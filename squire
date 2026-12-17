@@ -121,16 +121,21 @@ PRIVATE_LIST = Path('/srv/context-citadel/lib/private-workspaces.json')
 WORKDIR = re.compile(r'"(?:cwd|project)"\s*:\s*"((?:[^"\\]|\\.)*)"')
 
 
+_READERS = {}
+
+
 def private_workspaces():
     """The list's own reader (private_workspaces.py beside it), or None."""
     reader = PRIVATE_LIST.with_name('private_workspaces.py')
     if not PRIVATE_LIST.is_file() or not reader.is_file():
         return None
-    import importlib.util
-    spec = importlib.util.spec_from_file_location('squire_private_workspaces', reader)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.PrivateWorkspaces(PRIVATE_LIST)
+    if PRIVATE_LIST not in _READERS:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('squire_private_workspaces', reader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _READERS[PRIVATE_LIST] = module.PrivateWorkspaces(PRIVATE_LIST)
+    return _READERS[PRIVATE_LIST]
 
 
 def names_private_workspace(text, cwds=(), transcript=None, workspaces=None):
@@ -699,10 +704,6 @@ def check_once(directory, through=None, batch=None, catching_up=False):
             batch = next(live_batches(Path(config['transcript']), cursor, through, config['harness']), None)
         if batch is None:
             return False
-        if not batch['rendered']:
-            save(directory / 'cursor.json', batch['cursor'])
-            consume_bootstrap(directory, batch['cursor'])
-            return True
         # Records the observer is not shown (a Codex turn_context) carry cwd moves too.
         with open(config['transcript'], 'rb') as handle:
             handle.seek(cursor['offset'])
@@ -710,6 +711,10 @@ def check_once(directory, through=None, batch=None, catching_up=False):
         if names_private_workspace(seen + batch['data']):
             halt(directory, 'the watched session moved into a private workspace')
             return False
+        if not batch['rendered']:
+            save(directory / 'cursor.json', batch['cursor'])
+            consume_bootstrap(directory, batch['cursor'])
+            return True
         notes = load(directory / 'notes.json')
         version = len(notes['tuning'])
         log_turn(directory, f'Check transcript lines {batch["first"]}-{batch["last"]}')

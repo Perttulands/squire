@@ -1149,6 +1149,14 @@ class PrivateWorkspaces(Mechanics):
         self.assertTrue(config['stopped'])
         self.assertIn('private workspace', config['stop_reason'])
 
+    def test_a_move_in_a_batch_with_nothing_to_judge_still_stops_the_pair(self):
+        self.source.write_text(json.dumps({'type': 'turn_context', 'payload': {'cwd': str(self.private / 'x')}}) + '\n')
+        with patch.object(squire, 'validate_target'), self.judge_context() as judge, patch('builtins.print'):
+            self.assertFalse(squire.check_once(self.directory))
+        judge.assert_not_called()
+        self.assertTrue(squire.load(self.directory / 'config.json')['stopped'])
+        self.assertEqual(squire.load(self.directory / 'cursor.json')['offset'], 0, 'the cursor does not move past the move')
+
     def test_replay_of_a_private_session_is_refused(self):
         from types import SimpleNamespace
         self.source.write_text(json.dumps({'type': 'session_meta', 'payload': {'cwd': str(self.private)}}) + '\n' + record())
