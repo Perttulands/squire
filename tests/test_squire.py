@@ -1097,5 +1097,68 @@ class Mechanics(unittest.TestCase):
             squire.main(['say', 'squire-test', 'hello'])
 
 
+
+READER = Path('/srv/context-citadel/lib/private_workspaces.py')
+
+
+@unittest.skipUnless(READER.is_file(), 'no shared private-workspace list on this host')
+class PrivateWorkspaces(Mechanics):
+    """A session in a private workspace is refused (squire-h1a). A made-up
+    private root in a test copy of the shared list; no real session is read."""
+
+    def setUp(self):
+        super().setUp()
+        lists = self.home / 'lists'
+        lists.mkdir()
+        data = json.loads(READER.with_name('private-workspaces.json').read_text())
+        self.private = self.home / 'private-ws'
+        data['roots'].append({'path': str(self.private), 'why': 'test'})
+        data['relays'] = str(self.home / 'relays')
+        (lists / 'private-workspaces.json').write_text(json.dumps(data))
+        (lists / 'private_workspaces.py').write_text(READER.read_text())
+        patcher = patch.object(squire, 'PRIVATE_LIST', lists / 'private-workspaces.json')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def start(self, cwd):
+        from types import SimpleNamespace
+        args = SimpleNamespace(plan='Check the anchor.', plan_file=None, harness='codex', transcript=str(self.source))
+        target = {'socket': '/sock', 'pane': '%1', 'session': '$1', 'window': '@1', 'pane_pid': '101', 'cwd': str(cwd)}
+        with patch.object(squire, 'detect_target', return_value=target), patch.object(squire, 'validate_target', side_effect=AssertionError('refused before the pane is touched')):
+            squire.start_pair(args)
+
+    def test_attach_in_a_private_workspace_is_refused(self):
+        with self.assertRaisesRegex(ValueError, 'private workspace'):
+            self.start(self.private / 'x')
+
+    def test_attach_to_a_session_that_was_in_a_private_workspace_is_refused(self):
+        self.source.write_text(json.dumps({'type': 'turn_context', 'payload': {'cwd': str(self.private)}}) + '\n' + record())
+        with self.assertRaisesRegex(ValueError, 'private workspace'):
+            self.start('/srv/thing')
+
+    def test_attach_elsewhere_goes_on(self):
+        with self.assertRaisesRegex(AssertionError, 'refused before the pane'):
+            self.start('/srv/thing')
+
+    def test_a_session_moving_into_a_private_workspace_stops_the_pair_unjudged(self):
+        self.source.write_text(json.dumps({'type': 'turn_context', 'payload': {'cwd': str(self.private / 'x')}}) + '\n' + record('private work', 1001))
+        with patch.object(squire, 'validate_target'), self.judge_context() as judge, patch('builtins.print'):
+            self.assertFalse(squire.check_once(self.directory))
+        judge.assert_not_called()
+        config = squire.load(self.directory / 'config.json')
+        self.assertTrue(config['stopped'])
+        self.assertIn('private workspace', config['stop_reason'])
+
+    def test_replay_of_a_private_session_is_refused(self):
+        from types import SimpleNamespace
+        self.source.write_text(json.dumps({'type': 'session_meta', 'payload': {'cwd': str(self.private)}}) + '\n' + record())
+        args = SimpleNamespace(plan='p', plan_file=None, transcript=str(self.source), start_line=1, end_line=None, output=str(self.home / 'out.jsonl'))
+        with self.assertRaisesRegex(ValueError, 'private workspace'):
+            squire.replay(args)
+
+    def test_no_list_means_no_private_workspaces(self):
+        with patch.object(squire, 'PRIVATE_LIST', self.home / 'absent.json'):
+            self.assertFalse(squire.names_private_workspace('', [str(self.private)]))
+
 if __name__ == '__main__':
     unittest.main()

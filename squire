@@ -113,6 +113,47 @@ def validate_target(config):
         raise PaneBlocked('paired harness has a blocking confirmation dialog')
 
 
+# The host's shared list of private workspaces, when this host has one. The
+# observer's Codex thread persists in CODEX_HOME with a cwd under STATE, so a
+# session in a private workspace would leave its text outside it (squire-h1a):
+# Squire refuses such a session rather than give up its continuing thread.
+PRIVATE_LIST = Path('/srv/context-citadel/lib/private-workspaces.json')
+WORKDIR = re.compile(r'"(?:cwd|project)"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def private_workspaces():
+    """The list's own reader (private_workspaces.py beside it), or None."""
+    reader = PRIVATE_LIST.with_name('private_workspaces.py')
+    if not PRIVATE_LIST.is_file() or not reader.is_file():
+        return None
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('squire_private_workspaces', reader)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.PrivateWorkspaces(PRIVATE_LIST)
+
+
+def names_private_workspace(text, cwds=(), transcript=None, workspaces=None):
+    """Whether a session's cwd, its transcript's Claude project folder, or a
+    working directory its records name is in a private workspace."""
+    pw = workspaces or private_workspaces()
+    if pw is None:
+        return False
+    if transcript and '/.claude/projects/' in str(transcript):
+        if pw.private_claude_dir(str(transcript).split('/.claude/projects/', 1)[1].split('/', 1)[0]):
+            return True
+    found = list(cwds)
+    for match in WORKDIR.finditer(text or ''):
+        try:
+            found.append(json.loads('"' + match.group(1) + '"'))
+        except ValueError:
+            return True  # unreadable: assume the worst
+    return any(cwd and pw.private(cwd) for cwd in found)
+
+
+PRIVATE_REFUSAL = 'Squire does not watch a session in a private workspace: its observer thread would keep the transcript outside the workspace'
+
+
 def effective_codex_home(env=None, home=None):
     env = os.environ if env is None else env
     home = Path.home() if home is None else Path(home)
@@ -662,6 +703,13 @@ def check_once(directory, through=None, batch=None, catching_up=False):
             save(directory / 'cursor.json', batch['cursor'])
             consume_bootstrap(directory, batch['cursor'])
             return True
+        # Records the observer is not shown (a Codex turn_context) carry cwd moves too.
+        with open(config['transcript'], 'rb') as handle:
+            handle.seek(cursor['offset'])
+            seen = handle.read(batch['cursor']['offset'] - cursor['offset']).decode('utf-8', 'replace')
+        if names_private_workspace(seen + batch['data']):
+            halt(directory, 'the watched session moved into a private workspace')
+            return False
         notes = load(directory / 'notes.json')
         version = len(notes['tuning'])
         log_turn(directory, f'Check transcript lines {batch["first"]}-{batch["last"]}')
@@ -817,6 +865,8 @@ def start_pair(args):
         harness, transcript = discover_transcript(harness, target['cwd'])
     if not transcript.is_file():
         raise ValueError('transcript does not exist: ' + str(transcript))
+    if names_private_workspace(transcript.read_text(errors='replace'), [target['cwd']], transcript):
+        raise ValueError(PRIVATE_REFUSAL)
     validate_target(dict(target, harness=harness))
     for path in STATE.glob('squire-*/config.json'):
         existing = load(path)
@@ -862,7 +912,10 @@ def start_pair(args):
 def replay(args):
     text_plan = plan(args)
     source = Path(args.transcript).resolve()
-    lines = source.read_text().splitlines(keepends=True)
+    text = source.read_text()
+    if names_private_workspace(text, transcript=source):
+        raise ValueError(PRIVATE_REFUSAL)
+    lines = text.splitlines(keepends=True)
     end = args.end_line or len(lines)
     if args.start_line < 1 or end < args.start_line or end > len(lines):
         raise ValueError('invalid replay line range')
